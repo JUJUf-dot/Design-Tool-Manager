@@ -471,10 +471,12 @@ class ToolManager(tk.Tk):
         if app not in ("AutoCAD", "SketchUp"):
             raise ValueError("不明的安裝分類，拒絕移除安裝檔。")
         managed = self.managed_install_dir(app)
-        candidate = validate_managed_file(target, managed)
+        candidate = validate_managed_file(target, managed, must_exist=False)
         # The installer writes one file directly under this dedicated folder.
         if candidate.parent != managed.resolve(strict=False):
             raise ValueError("安裝檔不在管理器專用目錄第一層，已拒絕移除。")
+        if not candidate.exists():
+            return None
         return self.quarantine_file(candidate, managed, app=app, tool_name=p.get("name", ""), kind="installed")
 
     def disable_selected(self):
@@ -532,13 +534,23 @@ class ToolManager(tk.Tk):
             if removed_record:
                 self.tools.insert(i, p)
             # Best-effort rollback: restore quarantined files to their original managed paths.
+            restored_quarantine_paths = []
             for quarantined, original in reversed(moved):
                 try:
                     if quarantined.exists() and not original.exists():
                         original.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(str(quarantined), str(original))
+                        restored_quarantine_paths.append(str(quarantined.resolve(strict=False)))
                 except OSError:
                     pass
+            if restored_quarantine_paths:
+                manifest_path = DATA / "quarantine_index.json"
+                records = read_json(manifest_path, [])
+                if isinstance(records, list):
+                    write_json(manifest_path, [
+                        item for item in records
+                        if item.get("quarantine_path") not in restored_quarantine_paths
+                    ])
             messagebox.showerror("移除失敗", f"{e}\\n已嘗試還原本次移動的檔案。")
 
     def launch_app(self, key):
