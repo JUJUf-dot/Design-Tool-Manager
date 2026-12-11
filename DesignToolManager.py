@@ -32,12 +32,30 @@ def write_json(path, obj):
 
 
 def is_within(path, root):
-    """Resolve paths before comparison; never follow a DB path outside a managed root."""
+    """Return True only when the resolved path is contained by the resolved root."""
     try:
-        Path(path).resolve().relative_to(Path(root).resolve())
+        Path(path).expanduser().resolve(strict=False).relative_to(
+            Path(root).expanduser().resolve(strict=False)
+        )
         return True
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return False
+
+
+def validate_managed_file(path, root, *, must_exist=True):
+    """Validate a single non-symlink file inside a manager-owned directory."""
+    raw = Path(path).expanduser()
+    base = Path(root).expanduser().resolve(strict=False)
+    if raw.is_symlink():
+        raise ValueError("拒絕操作符號連結，避免檔案指向管理目錄之外。")
+    resolved = raw.resolve(strict=False)
+    if resolved == base or not is_within(resolved, base):
+        raise ValueError("檔案不在允許的管理目錄內，已拒絕操作。")
+    if must_exist and not resolved.is_file():
+        raise FileNotFoundError(resolved)
+    if resolved.exists() and not resolved.is_file():
+        raise ValueError("只允許操作單一檔案，不允許移動資料夾。")
+    return resolved
 
 
 class ToolManager(tk.Tk):
@@ -96,9 +114,10 @@ class ToolManager(tk.Tk):
             scroll = ttk.Scrollbar(box, orient="vertical", command=tree.yview); tree.configure(yscrollcommand=scroll.set)
             tree.pack(side="left", fill="both", expand=True); scroll.pack(side="right", fill="y")
             tree.bind("<<TreeviewSelect>>", lambda _e, a=app: self.on_tree_select(a))
-            # Some Windows ttk themes deliver TreeviewSelect late or inconsistently.
-            # Read the row under the pointer on release as a reliable fallback.
+            # Handle the row directly as well as the virtual selection event.
+            # The idle callback runs after ttk has completed its native selection.
             tree.bind("<ButtonRelease-1>", lambda e, a=app: self.on_tree_click(a, e), add="+")
+            tree.bind("<Return>", lambda _e: self.run_selected())
             tree.bind("<Double-1>", lambda _e: self.run_selected())
             self.trees[app] = tree
 
@@ -111,7 +130,7 @@ class ToolManager(tk.Tk):
         actions = ttk.Frame(detail); actions.pack(fill="x", pady=(8, 0))
         for text, command in (("▶ 執行／開啟", self.run_selected), ("安裝／啟用外掛", self.install_selected),
                               ("編輯工具說明", self.edit_selected), ("停用／移除安裝", self.disable_selected),
-                              ("從清單移除", self.remove_selected)):
+                              ("從清單移除", self.remove_selected), ("隔離區還原", self.restore_quarantine)):
             ttk.Button(actions, text=text, command=command).pack(fill="x", pady=2)
         self.status = tk.StringVar(value="就緒｜請新增工具，或選取既有工具。")
         ttk.Label(self, textvariable=self.status, relief="sunken", anchor="w", padding=5).pack(fill="x", side="bottom")
@@ -177,14 +196,18 @@ class ToolManager(tk.Tk):
     def on_tree_click(self, app, event):
         tree = self.trees[app]
         row = tree.identify_row(event.y)
-        if not row:
+        if not row or not tree.exists(row):
             return
         try:
             index = int(row)
-        except ValueError:
+        except (TypeError, ValueError):
             return
-        if 0 <= index < len(self.tools) and self.tools[index].get("app") == app:
-            self.select_tool(index, update_tree=False)
+        if not (0 <= index < len(self.tools)) or self.tools[index].get("app") != app:
+            return
+        # Explicitly synchronize ttk's selection, focus, detail panel and action target.
+        tree.selection_set(row)
+        tree.focus(row)
+        self.select_tool(index, update_tree=False)
 
     def on_tree_select(self, app):
         tree = self.trees[app]
@@ -209,7 +232,7 @@ class ToolManager(tk.Tk):
             tree.focus(str(index))
         self.detail_name.configure(text=p.get("name", "工具"))
         usage = p.get("usage") or self.default_usage(p)
-        self.set_detail(f"分類：{p.get('app', '工具')}\\n版本：{p.get('version', '—')}\\n狀態：{'已安裝／啟用' if p.get('enabled') else '未安裝'}\\n\\n用途說明：\\n{p.get('description', '尚未填寫用途說明。')}\\n\\n使用方式：\\n{usage}")
+        self.set_detail(f"分類：{p.get('app', '工具')}\n版本：{p.get('version', '—')}\n狀態：{'已安裝／啟用' if p.get('enabled') else '未安裝'}\n\n用途說明：\n{p.get('description', '尚未填寫用途說明。')}\n\n使用方式：\n{usage}")
         self.status.set(f"已選取：{p.get('name', '工具')}")
 
     def default_usage(self, p):
@@ -350,23 +373,95 @@ class ToolManager(tk.Tk):
             if val is not None: p[key] = val
         self.save_db(); self.render_lists(); self.select_tool(i)
 
-    def quarantine_file(self, target, allowed_root):
-        """Move a managed file into a recoverable quarantine; never permanently unlink it."""
+    def quarantine_file(self, target, allowed_root, *, app="", tool_name="", kind="file"):
+        """Move one validated managed file to quarantine and record its restore path."""
         raw = Path(target).expanduser()
-        resolved = raw.resolve()
-        root = Path(allowed_root).expanduser().resolve()
-        if not is_within(resolved, root):
-            raise ValueError("目標檔案不在管理器專用目錄內，已拒絕移除。")
-        if not resolved.exists():
+        if not raw.exists() and not raw.is_symlink():
             return None
-        if not resolved.is_file():
-            raise ValueError("只允許隔離單一檔案，不允許移除資料夾。")
-        quarantine = DATA / "quarantine"
+        root = Path(allowed_root).expanduser().resolve(strict=False)
+        resolved = validate_managed_file(raw, root)
+        quarantine = (DATA / "quarantine").resolve(strict=False)
         quarantine.mkdir(parents=True, exist_ok=True)
+        if not is_within(quarantine, DATA):
+            raise ValueError("隔離區路徑異常，已拒絕移除。")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         dest = self.unique_store_path(quarantine, f"{stamp}_{resolved.name}")
+        record = {
+            "quarantine_path": str(dest.resolve(strict=False)),
+            "original_path": str(resolved),
+            "app": app,
+            "tool_name": tool_name,
+            "kind": kind,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        manifest_path = DATA / "quarantine_index.json"
+        records = read_json(manifest_path, [])
+        if not isinstance(records, list):
+            records = []
         shutil.move(str(resolved), str(dest))
+        try:
+            records.append(record)
+            write_json(manifest_path, records)
+        except Exception:
+            if dest.exists() and not resolved.exists():
+                shutil.move(str(dest), str(resolved))
+            raise
         return dest
+
+    def restore_quarantine(self):
+        """Show quarantined files and restore only to validated manager-owned roots."""
+        manifest_path = DATA / "quarantine_index.json"
+        records = read_json(manifest_path, [])
+        if not isinstance(records, list) or not records:
+            messagebox.showinfo("隔離區還原", "目前沒有可還原的隔離檔案。")
+            return
+        win = tk.Toplevel(self)
+        win.title("隔離區還原")
+        win.geometry("680x360")
+        win.transient(self)
+        ttk.Label(win, text="選取檔案後按「還原」。只會還原到原本的管理器目錄。", padding=10).pack(anchor="w")
+        listing = tk.Listbox(win, height=12)
+        listing.pack(fill="both", expand=True, padx=10, pady=5)
+        for item in records:
+            listing.insert("end", f"{item.get('created_at','')}｜{item.get('tool_name','工具')}｜{Path(item.get('original_path','')).name}")
+        def restore():
+            selected = listing.curselection()
+            if not selected:
+                messagebox.showinfo("請選擇檔案", "請先選取一筆隔離紀錄。", parent=win)
+                return
+            index = selected[0]
+            item = records[index]
+            try:
+                qroot = (DATA / "quarantine").resolve(strict=False)
+                quarantined = validate_managed_file(item.get("quarantine_path", ""), qroot)
+                original = Path(item.get("original_path", "")).expanduser()
+                app = item.get("app")
+                allowed_roots = [STORE.resolve(strict=False)]
+                if app in ("AutoCAD", "SketchUp"):
+                    allowed_roots.append(self.managed_install_dir(app))
+                allowed_root = next((r for r in allowed_roots if is_within(original, r)), None)
+                if allowed_root is None:
+                    raise ValueError("原始路徑不屬於管理器管理目錄，拒絕還原。")
+                original = original.resolve(strict=False)
+                if original.exists() or original.is_symlink():
+                    raise FileExistsError(f"還原目的地已存在，為避免覆蓋而停止：{original}")
+                original.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(quarantined), str(original))
+                updated = records[:index] + records[index + 1:]
+                try:
+                    write_json(manifest_path, updated)
+                except Exception:
+                    shutil.move(str(original), str(quarantined))
+                    raise
+                messagebox.showinfo("還原完成", f"已還原至：\\n{original}", parent=win)
+                win.destroy()
+                self.status.set("隔離檔案已還原。")
+            except Exception as exc:
+                messagebox.showerror("還原失敗", str(exc), parent=win)
+        buttons = ttk.Frame(win, padding=10)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="還原選取檔案", command=restore).pack(side="right")
+        ttk.Button(buttons, text="關閉", command=win.destroy).pack(side="right", padx=6)
 
     def safe_unlink_installed(self, p):
         target = p.get("installed_to")
@@ -376,7 +471,11 @@ class ToolManager(tk.Tk):
         if app not in ("AutoCAD", "SketchUp"):
             raise ValueError("不明的安裝分類，拒絕移除安裝檔。")
         managed = self.managed_install_dir(app)
-        return self.quarantine_file(target, managed)
+        candidate = validate_managed_file(target, managed)
+        # The installer writes one file directly under this dedicated folder.
+        if candidate.parent != managed.resolve(strict=False):
+            raise ValueError("安裝檔不在管理器專用目錄第一層，已拒絕移除。")
+        return self.quarantine_file(candidate, managed, app=app, tool_name=p.get("name", ""), kind="installed")
 
     def disable_selected(self):
         i = self.get_selected()
@@ -418,7 +517,7 @@ class ToolManager(tk.Tk):
             if installed:
                 moved.append((installed, Path(target)))
             if src.is_file():
-                moved_src = self.quarantine_file(src, STORE)
+                moved_src = self.quarantine_file(src, STORE, app=p.get("app", ""), tool_name=p.get("name", ""), kind="library")
                 if moved_src:
                     moved.append((moved_src, src))
             self.tools.pop(i)
