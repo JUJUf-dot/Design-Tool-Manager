@@ -4,6 +4,7 @@ import os
 import sys
 import json
 import shutil
+import time
 import subprocess
 import tkinter as tk
 from pathlib import Path
@@ -73,6 +74,7 @@ class ToolManager(tk.Tk):
         ttk.Button(top, text="開啟 AutoCAD", command=lambda: self.launch_app("autocad_exe")).pack(side="left", padx=(0, 6))
         ttk.Button(top, text="開啟 SketchUp", command=lambda: self.launch_app("sketchup_exe")).pack(side="left", padx=6)
         ttk.Button(top, text="＋ 新增工具", command=self.add_tool).pack(side="left", padx=12)
+        ttk.Button(top, text="↻ 更新清單", command=self.refresh_lists).pack(side="left", padx=4)
         ttk.Button(top, text="程式路徑設定", command=self.settings_dialog).pack(side="right", padx=4)
         ttk.Button(top, text="建立桌面捷徑", command=self.create_desktop_launcher).pack(side="right", padx=4)
         search = ttk.Frame(self, padding=(16, 0, 16, 8)); search.pack(fill="x")
@@ -94,6 +96,9 @@ class ToolManager(tk.Tk):
             scroll = ttk.Scrollbar(box, orient="vertical", command=tree.yview); tree.configure(yscrollcommand=scroll.set)
             tree.pack(side="left", fill="both", expand=True); scroll.pack(side="right", fill="y")
             tree.bind("<<TreeviewSelect>>", lambda _e, a=app: self.on_tree_select(a))
+            # Some Windows ttk themes deliver TreeviewSelect late or inconsistently.
+            # Read the row under the pointer on release as a reliable fallback.
+            tree.bind("<ButtonRelease-1>", lambda e, a=app: self.on_tree_click(a, e), add="+")
             tree.bind("<Double-1>", lambda _e: self.run_selected())
             self.trees[app] = tree
 
@@ -115,9 +120,35 @@ class ToolManager(tk.Tk):
         self.detail_text.configure(state="normal"); self.detail_text.delete("1.0", "end")
         self.detail_text.insert("1.0", text); self.detail_text.configure(state="disabled")
 
+    def refresh_lists(self):
+        """Refresh visible rows and reconcile installed status with actual managed files."""
+        changed = False
+        for p in self.tools:
+            target = p.get("installed_to")
+            if target:
+                app = p.get("app")
+                try:
+                    managed = self.managed_install_dir(app)
+                    if not managed.is_dir():
+                        continue
+                    resolved = Path(target).expanduser().resolve()
+                    actual = resolved.is_file() and is_within(resolved, managed)
+                except (OSError, ValueError, TypeError):
+                    # Invalid/missing configuration is not proof that an install vanished.
+                    continue
+                if bool(p.get("enabled")) != actual:
+                    p["enabled"] = actual
+                    if not actual:
+                        p.pop("installed_to", None)
+                    changed = True
+        if changed:
+            self.save_db()
+        self.render_lists()
+        self.status.set("清單已更新｜已重新整理工具資料與安裝狀態。")
+
     def render_lists(self):
-        self.row_to_index.clear()
         term = self.query.get().strip().casefold()
+        visible_selected = False
         for app, tree in self.trees.items():
             tree.delete(*tree.get_children())
             for i, p in enumerate(self.tools):
@@ -126,26 +157,59 @@ class ToolManager(tk.Tk):
                 searchable = " ".join(str(p.get(k, "")) for k in ("name", "version", "description", "category")).casefold()
                 if term and term not in searchable:
                     continue
-                iid = str(i); self.row_to_index[iid] = i
+                iid = str(i)
                 status = "已安裝／啟用" if p.get("enabled") else "未安裝"
                 kind = "外掛" if Path(str(p.get("file", ""))).suffix.lower() in CAD_EXTS | SK_EXTS else "獨立程式"
                 tree.insert("", "end", iid=iid, values=(p.get("name", "未命名工具"), p.get("version", "—"), status, kind))
+                if self.selected_index == i:
+                    visible_selected = True
+        if visible_selected and self.selected_index is not None:
+            p = self.tools[self.selected_index]
+            tree = self.trees.get(p.get("app"))
+            if tree and tree.exists(str(self.selected_index)):
+                tree.selection_set(str(self.selected_index))
+                tree.focus(str(self.selected_index))
+        elif self.selected_index is not None:
+            self.selected_index = None
+            self.detail_name.configure(text="請選擇工具")
+            self.set_detail("在 CAD 或 SketchUp 清單選取工具，即可查看用途、版本及操作方式。")
+
+    def on_tree_click(self, app, event):
+        tree = self.trees[app]
+        row = tree.identify_row(event.y)
+        if not row:
+            return
+        try:
+            index = int(row)
+        except ValueError:
+            return
+        if 0 <= index < len(self.tools) and self.tools[index].get("app") == app:
+            self.select_tool(index, update_tree=False)
 
     def on_tree_select(self, app):
-        tree = self.trees[app]; picked = tree.selection()
-        if not picked: return
-        index = self.row_to_index.get(picked[0])
-        if index is not None: self.select_tool(index)
+        tree = self.trees[app]
+        picked = tree.selection()
+        if not picked:
+            return
+        try:
+            index = int(picked[0])
+        except (ValueError, TypeError):
+            return
+        if 0 <= index < len(self.tools) and self.tools[index].get("app") == app:
+            self.select_tool(index, update_tree=False)
 
-    def select_tool(self, index):
-        if index is None or not 0 <= index < len(self.tools): return
-        self.selected_index = index; p = self.tools[index]
+    def select_tool(self, index, update_tree=True):
+        if index is None or not 0 <= index < len(self.tools):
+            return
+        self.selected_index = index
+        p = self.tools[index]
         tree = self.trees.get(p.get("app"))
-        if tree and tree.exists(str(index)):
-            tree.selection_set(str(index)); tree.focus(str(index))
+        if update_tree and tree and tree.exists(str(index)):
+            tree.selection_set(str(index))
+            tree.focus(str(index))
         self.detail_name.configure(text=p.get("name", "工具"))
         usage = p.get("usage") or self.default_usage(p)
-        self.set_detail(f"分類：{p.get('app', '工具')}\n版本：{p.get('version', '—')}\n狀態：{'已安裝／啟用' if p.get('enabled') else '未安裝'}\n\n用途說明：\n{p.get('description', '尚未填寫用途說明。')}\n\n使用方式：\n{usage}")
+        self.set_detail(f"分類：{p.get('app', '工具')}\\n版本：{p.get('version', '—')}\\n狀態：{'已安裝／啟用' if p.get('enabled') else '未安裝'}\\n\\n用途說明：\\n{p.get('description', '尚未填寫用途說明。')}\\n\\n使用方式：\\n{usage}")
         self.status.set(f"已選取：{p.get('name', '工具')}")
 
     def default_usage(self, p):
@@ -286,15 +350,33 @@ class ToolManager(tk.Tk):
             if val is not None: p[key] = val
         self.save_db(); self.render_lists(); self.select_tool(i)
 
+    def quarantine_file(self, target, allowed_root):
+        """Move a managed file into a recoverable quarantine; never permanently unlink it."""
+        raw = Path(target).expanduser()
+        resolved = raw.resolve()
+        root = Path(allowed_root).expanduser().resolve()
+        if not is_within(resolved, root):
+            raise ValueError("目標檔案不在管理器專用目錄內，已拒絕移除。")
+        if not resolved.exists():
+            return None
+        if not resolved.is_file():
+            raise ValueError("只允許隔離單一檔案，不允許移除資料夾。")
+        quarantine = DATA / "quarantine"
+        quarantine.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = self.unique_store_path(quarantine, f"{stamp}_{resolved.name}")
+        shutil.move(str(resolved), str(dest))
+        return dest
+
     def safe_unlink_installed(self, p):
         target = p.get("installed_to")
-        if not target: return
+        if not target:
+            return None
         app = p.get("app")
-        if app not in ("AutoCAD", "SketchUp"): raise ValueError("不明的安裝分類，拒絕刪除安裝檔。")
+        if app not in ("AutoCAD", "SketchUp"):
+            raise ValueError("不明的安裝分類，拒絕移除安裝檔。")
         managed = self.managed_install_dir(app)
-        resolved = Path(target).expanduser().resolve()
-        if not is_within(resolved, managed): raise ValueError("安裝檔不在管理器專用安裝目錄內，已保留該檔案。")
-        if resolved.is_file(): resolved.unlink()
+        return self.quarantine_file(target, managed)
 
     def disable_selected(self):
         i = self.get_selected()
@@ -304,23 +386,61 @@ class ToolManager(tk.Tk):
             self.safe_unlink_installed(p)
             p["enabled"] = False; p.pop("installed_to", None)
             self.save_db(); self.render_lists(); self.select_tool(i)
-            self.status.set("已停用外掛；管理庫副本與原始來源檔均保留。")
+            self.status.set("已停用外掛；安裝副本已移至 data\\quarantine，管理庫副本與原始來源檔均保留。")
         except Exception as e: messagebox.showerror("停用失敗", str(e))
 
     def remove_selected(self):
         i = self.get_selected()
-        if i is None: messagebox.showinfo("請選擇工具", "請先選取一列工具。"); return
-        p = self.tools[i]
-        if not messagebox.askyesno("確認移除", f"從管理清單、管理庫副本與管理器安裝目錄移除「{p.get('name', '工具')}」？\n使用者原始來源檔不會刪除。"):
+        if i is None:
+            messagebox.showinfo("請選擇工具", "請先選取一列工具。")
             return
+        p = self.tools[i]
+        if not messagebox.askyesno(
+            "確認移除",
+            f"將「{p.get('name', '工具')}」從清單移除？\\n\\n"
+            "管理庫副本及管理器安裝副本會移至 data\\\\quarantine 隔離區，不會直接永久刪除。\\n"
+            "使用者原始來源檔不會刪除。"
+        ):
+            return
+        moved = []
+        removed_record = False
         try:
-            self.safe_unlink_installed(p)
+            # Validate every managed path before moving anything.
             src = self.store_path(p)
-            if src.is_file(): src.unlink()
-            self.tools.pop(i); self.save_db(); self.selected_index = None; self.render_lists()
-            self.detail_name.configure(text="請選擇工具"); self.set_detail("在 CAD 或 SketchUp 清單選取工具查看說明。")
-            self.status.set("已從清單移除；原始來源檔保留。")
-        except Exception as e: messagebox.showerror("移除失敗", str(e))
+            target = p.get("installed_to")
+            if target:
+                app = p.get("app")
+                if app not in ("AutoCAD", "SketchUp"):
+                    raise ValueError("不明的安裝分類，拒絕移除安裝檔。")
+                if not is_within(Path(target).expanduser().resolve(), self.managed_install_dir(app)):
+                    raise ValueError("安裝檔不在管理器專用目錄內，已保留該檔案。")
+            installed = self.safe_unlink_installed(p)
+            if installed:
+                moved.append((installed, Path(target)))
+            if src.is_file():
+                moved_src = self.quarantine_file(src, STORE)
+                if moved_src:
+                    moved.append((moved_src, src))
+            self.tools.pop(i)
+            removed_record = True
+            self.save_db()
+            self.selected_index = None
+            self.render_lists()
+            self.detail_name.configure(text="請選擇工具")
+            self.set_detail("在 CAD 或 SketchUp 清單選取工具查看說明。")
+            self.status.set(f"已移除工具；{len(moved)} 個檔案已移至隔離區，可手動復原。")
+        except Exception as e:
+            if removed_record:
+                self.tools.insert(i, p)
+            # Best-effort rollback: restore quarantined files to their original managed paths.
+            for quarantined, original in reversed(moved):
+                try:
+                    if quarantined.exists() and not original.exists():
+                        original.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(quarantined), str(original))
+                except OSError:
+                    pass
+            messagebox.showerror("移除失敗", f"{e}\\n已嘗試還原本次移動的檔案。")
 
     def launch_app(self, key):
         exe = self.cfg.get(key, "")

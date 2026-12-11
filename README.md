@@ -22,3 +22,16 @@ The workflow builds the Windows EXE on GitHub's Windows runner. This local envir
 ## Notes
 
 Select **＋新增工具** and choose AutoCAD or SketchUp explicitly for ambiguous file types. CAD `.lsp/.fas/.vlx` and SketchUp `.rb` files are validated against their category. `data/settings.json` and `data/plugins.json` are editable JSON files stored beside the EXE.
+
+
+## 修正版補充（清單選取與安全移除）
+
+- 清單新增「更新清單」按鈕，可重新核對管理器安裝副本是否仍存在。
+- Treeview 同時使用選取事件與滑鼠列點擊事件，避免 Windows ttk 主題下選取事件未更新右側說明。
+- 清單列以工具資料索引作為識別值，點選時會再次核對所屬軟體分類。
+- 「停用」與「從清單移除」不再永久刪除管理器管理的檔案；檔案會移至 `data/quarantine` 隔離區。
+- 移除前會驗證來源路徑必須位於管理器 `plugins` 或專用安裝目錄內；不符合就拒絕操作。
+- 移除途中若發生錯誤，程式會嘗試把已移動的檔案還原。
+- 使用者原始來源檔不會被刪除。隔離區檔案可由使用者手動移回原路徑復原。
+
+注意：此版本仍以管理器專用子目錄作為安裝範圍；既有 AutoCAD / SketchUp loader 檔案不會在移除單一工具時自動刪除，以免影響其他外掛。
