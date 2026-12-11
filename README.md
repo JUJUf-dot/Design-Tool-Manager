@@ -14,7 +14,7 @@ The workflow builds the Windows EXE on GitHub's Windows runner. This local envir
 ## Safety behavior
 
 - Adding an item copies the selected source into `plugins/`; the original source is never deleted.
-- Removing an item deletes its database record and manager copy only.
+- Removing an item moves its manager-library copy and installed manager copy into `data/quarantine`; it does not permanently delete them.
 - Installation copies plugins only into a `DesignToolManager` subfolder under the configured host plugin directory.
 - Disable/remove refuses to delete a recorded installation path outside that dedicated folder.
 - AutoCAD autoload covers `.lsp`, `.fas`, and `.vlx`. SketchUp uses a manager-owned top-level Ruby loader.
@@ -35,3 +35,22 @@ Select **＋新增工具** and choose AutoCAD or SketchUp explicitly for ambiguo
 - 使用者原始來源檔不會被刪除。隔離區檔案可由使用者手動移回原路徑復原。
 
 注意：此版本仍以管理器專用子目錄作為安裝範圍；既有 AutoCAD / SketchUp loader 檔案不會在移除單一工具時自動刪除，以免影響其他外掛。
+
+
+## Regression tests
+
+Run the path-safety tests from the project root:
+
+```powershell
+py -3 -m unittest discover -s tests -v
+```
+
+The tests cover in-root paths, outside paths, directories, symbolic links, and missing managed targets. The UI is still a Windows Tk application; verify row selection and quarantine restore on Windows after downloading the latest build.
+
+## Quarantine and restore
+
+- **停用／移除安裝** moves only the single installed file directly inside the configured `DesignToolManager` install folder.
+- **從清單移除** moves the manager-library copy and, when present, the installed copy into `data/quarantine`.
+- Every quarantined file is indexed in `data/quarantine_index.json` with its original path and tool category.
+- Use **隔離區還原** in the application to restore a selected file. The restore action refuses to overwrite an existing file and only allows restoration into the manager's library or the manager-owned install folder.
+- Symbolic links, directories, and paths outside those managed roots are rejected. Original source files selected when adding a tool are not touched.
